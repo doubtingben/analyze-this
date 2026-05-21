@@ -11,6 +11,11 @@ from typing import Optional
 
 import firebase_admin
 import requests
+
+import urllib.parse
+import socket
+import ipaddress
+import httpx
 from firebase_admin import storage
 from openai import OpenAI
 
@@ -669,6 +674,19 @@ def _extract_remote_text(source_url: str) -> Optional[str]:
     return text
 
 
+
+def _resolve_and_validate_ip(hostname: str) -> str:
+    try:
+        ip = socket.gethostbyname(hostname)
+    except socket.gaierror:
+        raise ValueError("dns_resolution_failed")
+    ip_obj = ipaddress.ip_address(ip)
+    if (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or
+        ip_obj.is_unspecified or str(ip_obj) == "0.0.0.0"):
+        raise ValueError("blocked_ip")
+    return ip
+
+
 def _extract_remote_text_with_diagnostics(source_url: str) -> tuple[Optional[str], dict]:
     if not source_url:
         return None, {
@@ -677,20 +695,43 @@ def _extract_remote_text_with_diagnostics(source_url: str) -> tuple[Optional[str
         }
 
     try:
-        response = requests.get(
-            source_url,
-            timeout=PODCAST_FETCH_TIMEOUT_SECONDS,
-            headers={"User-Agent": PODCAST_FETCH_USER_AGENT},
-            allow_redirects=True,
-        )
+        parsed_url = urllib.parse.urlparse(source_url)
+        if not parsed_url.hostname:
+             raise ValueError("invalid_url")
+
+        _resolve_and_validate_ip(parsed_url.hostname)
+
+        current_url = source_url
+        response = None
+
+        with httpx.Client(timeout=PODCAST_FETCH_TIMEOUT_SECONDS, follow_redirects=False) as client:
+            for _ in range(5):
+                parsed = urllib.parse.urlparse(current_url)
+                if not parsed.hostname:
+                    raise ValueError("invalid_redirect_url")
+                _resolve_and_validate_ip(parsed.hostname)
+
+                response = client.get(
+                    current_url,
+                    headers={"User-Agent": PODCAST_FETCH_USER_AGENT}
+                )
+
+                if 300 <= response.status_code < 400:
+                    location = response.headers.get("Location")
+                    if not location:
+                        break
+                    current_url = urllib.parse.urljoin(current_url, location)
+                else:
+                    break
+
         response.raise_for_status()
-    except requests.Timeout:
+    except httpx.TimeoutException:
         return None, {
             "source": "source_url",
             "source_url": source_url,
             "failure_reason": "source_fetch_timeout",
         }
-    except requests.HTTPError as exc:
+    except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code if exc.response is not None else None
         return None, {
             "source": "source_url",
@@ -698,11 +739,17 @@ def _extract_remote_text_with_diagnostics(source_url: str) -> tuple[Optional[str
             "status_code": status_code,
             "failure_reason": f"source_fetch_http_{status_code or 'unknown'}",
         }
-    except requests.RequestException as exc:
+    except httpx.RequestError as exc:
         return None, {
             "source": "source_url",
             "source_url": source_url,
             "failure_reason": f"source_fetch_request_error:{type(exc).__name__}",
+        }
+    except ValueError as exc:
+        return None, {
+            "source": "source_url",
+            "source_url": source_url,
+            "failure_reason": f"source_fetch_validation_error:{str(exc)}",
         }
     except Exception as exc:
         return None, {
@@ -715,7 +762,7 @@ def _extract_remote_text_with_diagnostics(source_url: str) -> tuple[Optional[str
     details = {
         "source": "source_url",
         "source_url": source_url,
-        "final_url": response.url,
+        "final_url": str(response.url),
         "status_code": response.status_code,
         "content_type": content_type,
         "content_length": len(response.content or b""),
@@ -731,7 +778,6 @@ def _extract_remote_text_with_diagnostics(source_url: str) -> tuple[Optional[str
     details["text_length"] = len(text or "")
     details["failure_reason"] = None if text else "source_html_text_extraction_empty"
     return text, details
-
 
 def _extract_html_text(html: str) -> str:
     if not html:
