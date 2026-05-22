@@ -40,7 +40,7 @@ class TestPodcastContent(unittest.TestCase):
         self.assertIn("Example Article", script)
         self.assertIn("First paragraph line one. Line two.\n\nSecond paragraph starts here.", script)
 
-    @patch("podcast_content.requests.get")
+    @patch("podcast_content.httpx.Client.get")
     def test_build_podcast_script_uses_analysis_as_intro_and_source_url_as_body(self, mock_get):
         response = Mock()
         response.headers = {"content-type": "text/html; charset=utf-8"}
@@ -57,6 +57,8 @@ class TestPodcastContent(unittest.TestCase):
         """
         response.content = response.text.encode("utf-8")
         response.raise_for_status.return_value = None
+        response.status_code = 200
+        response.url = "https://example.com/article"
         mock_get.return_value = response
 
         item = {
