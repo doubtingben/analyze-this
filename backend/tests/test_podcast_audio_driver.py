@@ -38,7 +38,8 @@ class _MockAsyncClient:
 
 
 class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
-    async def test_normalize_source_audio_downloads_external_url(self):
+    @patch("podcast_drivers.elevenlabs._resolve_and_validate_ip")
+    async def test_normalize_source_audio_downloads_external_url(self, mock_resolve_ip):
         driver = ElevenLabsPodcastAudioDriver()
         response = _MockResponse(content=b"remote-audio")
 
@@ -54,6 +55,24 @@ class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.audio_bytes, b"remote-audio")
         self.assertEqual(result.mime_type, "audio/mpeg")
         self.assertEqual(result.provider, "source")
+        self.assertTrue(mock_resolve_ip.called)
+
+    @patch("podcast_drivers.elevenlabs._resolve_and_validate_ip")
+    async def test_normalize_source_audio_blocks_internal_ip(self, mock_resolve_ip):
+        driver = ElevenLabsPodcastAudioDriver()
+
+        # Simulate blocking an internal IP
+        mock_resolve_ip.side_effect = ValueError("blocked_ip")
+
+        with self.assertRaises(ValueError) as context:
+            await driver.normalize_source_audio(
+                source_item={
+                    "content": "http://169.254.169.254/latest/meta-data/",
+                    "item_metadata": {"mimeType": "audio/mpeg"},
+                },
+                metadata={"item_id": "abc"},
+            )
+        self.assertEqual(str(context.exception), "blocked_ip")
 
     async def test_synthesize_speech_uses_voice_settings_and_chunks_long_text(self):
         client = _MockAsyncClient(_MockResponse(content=b"segment-audio"))
