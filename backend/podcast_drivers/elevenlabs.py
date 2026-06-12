@@ -1,5 +1,7 @@
 import os
 import base64
+import urllib.parse
+from podcast_content import _resolve_and_validate_ip
 
 import httpx
 
@@ -83,10 +85,33 @@ class ElevenLabsPodcastAudioDriver(PodcastAudioDriver):
 
     async def _read_source_audio_bytes(self, source_path: str) -> bytes:
         if source_path.startswith(("http://", "https://")):
-            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-                response = await client.get(source_path)
-                response.raise_for_status()
-                return response.content
+            current_url = source_path
+
+            parsed_url = urllib.parse.urlparse(current_url)
+            if not parsed_url.hostname:
+                 raise ValueError("invalid_url")
+            _resolve_and_validate_ip(parsed_url.hostname)
+
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=False) as client:
+                for _ in range(5):
+                    response = await client.get(current_url)
+
+                    if 300 <= response.status_code < 400:
+                        location = response.headers.get("Location")
+                        if not location:
+                            break
+
+                        current_url = urllib.parse.urljoin(current_url, location)
+                        parsed = urllib.parse.urlparse(current_url)
+                        if not parsed.hostname:
+                            raise ValueError("invalid_redirect_url")
+                        _resolve_and_validate_ip(parsed.hostname)
+                        continue
+
+                    response.raise_for_status()
+                    return response.content
+
+                raise RuntimeError("too_many_redirects")
 
         if source_path.startswith("data:"):
             try:
