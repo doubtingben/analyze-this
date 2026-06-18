@@ -9,9 +9,10 @@ from podcast_drivers.elevenlabs import ElevenLabsPodcastAudioDriver
 
 
 class _MockResponse:
-    def __init__(self, content=b"audio-bytes", status_code=200):
+    def __init__(self, content=b"audio-bytes", status_code=200, headers=None):
         self.content = content
         self.status_code = status_code
+        self.headers = headers or {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -30,6 +31,8 @@ class _MockAsyncClient:
         return False
 
     async def get(self, url, **kwargs):
+        if isinstance(self.response, list):
+            return self.response.pop(0)
         return self.response
 
     async def post(self, url, json=None, headers=None, **kwargs):
@@ -42,7 +45,8 @@ class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
         driver = ElevenLabsPodcastAudioDriver()
         response = _MockResponse(content=b"remote-audio")
 
-        with patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient(response)):
+        with patch("podcast_drivers.elevenlabs._resolve_and_validate_ip") as mock_validate_ip, \
+             patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient(response)):
             result = await driver.normalize_source_audio(
                 source_item={
                     "content": "https://example.com/audio.mp3",
@@ -50,10 +54,68 @@ class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
                 },
                 metadata={"item_id": "abc"},
             )
+            mock_validate_ip.assert_called_once_with("example.com")
 
         self.assertEqual(result.audio_bytes, b"remote-audio")
         self.assertEqual(result.mime_type, "audio/mpeg")
         self.assertEqual(result.provider, "source")
+
+    async def test_normalize_source_audio_blocks_ssrf(self):
+        driver = ElevenLabsPodcastAudioDriver()
+        response = _MockResponse(content=b"remote-audio")
+
+        with patch("podcast_drivers.elevenlabs._resolve_and_validate_ip", side_effect=ValueError("blocked_ip")) as mock_validate_ip, \
+             patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient(response)):
+            with self.assertRaises(ValueError) as context:
+                await driver.normalize_source_audio(
+                    source_item={
+                        "content": "http://169.254.169.254/latest/meta-data/",
+                        "item_metadata": {"mimeType": "audio/mpeg"},
+                    },
+                    metadata={"item_id": "abc"},
+                )
+            self.assertEqual(str(context.exception), "blocked_ip")
+
+    async def test_normalize_source_audio_redirect_ssrf(self):
+        driver = ElevenLabsPodcastAudioDriver()
+
+        response_redirect = _MockResponse(status_code=302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+        response_final = _MockResponse(content=b"remote-audio")
+
+        with patch("podcast_drivers.elevenlabs._resolve_and_validate_ip", side_effect=["93.184.216.34", ValueError("blocked_ip")]) as mock_validate_ip, \
+             patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient([response_redirect, response_final])):
+
+            with self.assertRaises(ValueError) as context:
+                await driver.normalize_source_audio(
+                    source_item={
+                        "content": "http://example.com/redirect",
+                        "item_metadata": {"mimeType": "audio/mpeg"},
+                    },
+                    metadata={"item_id": "abc"},
+                )
+
+            self.assertEqual(mock_validate_ip.call_count, 2)
+            self.assertEqual(str(context.exception), "blocked_ip")
+
+    async def test_normalize_source_audio_too_many_redirects(self):
+        driver = ElevenLabsPodcastAudioDriver()
+
+        # Create a list of 5 redirect responses
+        responses = [_MockResponse(status_code=302, headers={"Location": "http://example.com/loop"}) for _ in range(5)]
+
+        with patch("podcast_drivers.elevenlabs._resolve_and_validate_ip"), \
+             patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient(responses)):
+
+            with self.assertRaises(RuntimeError) as context:
+                await driver.normalize_source_audio(
+                    source_item={
+                        "content": "http://example.com/start",
+                        "item_metadata": {"mimeType": "audio/mpeg"},
+                    },
+                    metadata={"item_id": "abc"},
+                )
+
+            self.assertEqual(str(context.exception), "too_many_redirects")
 
     async def test_synthesize_speech_uses_voice_settings_and_chunks_long_text(self):
         client = _MockAsyncClient(_MockResponse(content=b"segment-audio"))
