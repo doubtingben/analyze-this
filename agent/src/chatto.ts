@@ -16,7 +16,10 @@ import {
     GetRoomEventsResponse,
 } from './gen/chatto/api/v1/room_timeline_pb.js';
 import { GetUserRequest, GetUserResponse } from './gen/chatto/api/v1/member_directory_pb.js';
-import { JoinRoomRequest, JoinRoomResponse } from './gen/chatto/api/v1/rooms_pb.js';
+import { JoinRoomRequest, JoinRoomResponse, RoomKind } from './gen/chatto/api/v1/rooms_pb.js';
+import type { Room } from './gen/chatto/api/v1/rooms_pb.js';
+import { GetRoomRequest, GetRoomResponse } from './gen/chatto/api/v1/room_directory_pb.js';
+import { PresenceStatus, UpdatePresenceRequest } from './gen/chatto/api/v1/presence_pb.js';
 import type { Message as ChattoMessage } from './gen/chatto/api/v1/message_types_pb.js';
 import type { User } from './gen/chatto/api/v1/users_pb.js';
 
@@ -44,12 +47,14 @@ export class ChattoClient {
     private readonly baseUrl: string;
     private readonly token: string;
     private readonly userCache = new Map<string, User>();
+    private readonly roomCache = new Map<string, Room>();
 
     private ws: WebSocket | null = null;
     private stopped = false;
     private reconnectDelayMs = 2000;
     private heartbeatWatchdog: NodeJS.Timeout | null = null;
     private heartbeatIntervalSeconds = 30;
+    private presenceTimer: NodeJS.Timeout | null = null;
     private onRoomMessage: RoomMessageHandler | null = null;
 
     constructor(options: ChattoClientOptions) {
@@ -129,6 +134,31 @@ export class ChattoClient {
         console.log(`Joined Chatto room ${response.room?.name ?? roomId} (${roomId}).`);
     }
 
+    async getRoom(roomId: string): Promise<Room | null> {
+        const cached = this.roomCache.get(roomId);
+        if (cached) {
+            return cached;
+        }
+        try {
+            const request = new GetRoomRequest({ roomId });
+            const json = await this.callConnect('chatto.api.v1.RoomDirectoryService', 'GetRoom', request.toJson());
+            const response = GetRoomResponse.fromJson(json, JSON_PARSE_OPTIONS);
+            const room = response.room?.room;
+            if (room) {
+                this.roomCache.set(room.id, room);
+                return room;
+            }
+        } catch (error) {
+            console.error(`Failed to look up Chatto room ${roomId}:`, error);
+        }
+        return null;
+    }
+
+    async isDmRoom(roomId: string): Promise<boolean> {
+        const room = await this.getRoom(roomId);
+        return room?.kind === RoomKind.DM;
+    }
+
     async getMessage(roomId: string, eventId: string): Promise<ChattoMessage | null> {
         const request = new GetMessageRequest({ roomId, eventId });
         const json = await this.callConnect('chatto.api.v1.MessageService', 'GetMessage', request.toJson());
@@ -198,8 +228,37 @@ export class ChattoClient {
     stop(): void {
         this.stopped = true;
         this.clearWatchdog();
+        this.stopPresenceRefresh();
         this.ws?.terminate();
         this.ws = null;
+    }
+
+    /**
+     * Chatto presence is a server-side record that expires unless refreshed,
+     * so send ONLINE periodically while the realtime stream is connected.
+     */
+    private startPresenceRefresh(): void {
+        this.stopPresenceRefresh();
+        const refresh = async () => {
+            try {
+                const request = new UpdatePresenceRequest({
+                    status: PresenceStatus.ONLINE,
+                    userSelected: false,
+                });
+                await this.callConnect('chatto.api.v1.MyAccountService', 'UpdatePresence', request.toJson());
+            } catch (error) {
+                console.error('Failed to refresh Chatto presence:', error);
+            }
+        };
+        void refresh();
+        this.presenceTimer = setInterval(refresh, 60_000);
+    }
+
+    private stopPresenceRefresh(): void {
+        if (this.presenceTimer) {
+            clearInterval(this.presenceTimer);
+            this.presenceTimer = null;
+        }
     }
 
     private realtimeUrl(): string {
@@ -245,6 +304,7 @@ export class ChattoClient {
 
         ws.on('close', () => {
             this.clearWatchdog();
+            this.stopPresenceRefresh();
             if (this.ws === ws) {
                 this.ws = null;
             }
@@ -274,6 +334,7 @@ export class ChattoClient {
             case 'subscribed':
                 console.log('Chatto realtime event stream subscribed.');
                 this.reconnectDelayMs = 2000;
+                this.startPresenceRefresh();
                 break;
             case 'event': {
                 const event = frame.value.event;

@@ -46,8 +46,12 @@ Behavior:
   (seeded from the room timeline at startup) for LLM context.
 - The bot replies when a message mentions its name (display name, login, or
   `CHATTO_BOT_NAME`), and answers in-thread when the mention was in a thread.
+- Direct messages are always answered — no mention needed. Each DM room keeps
+  its own history window, seeded from the room timeline on first contact.
 - Replies reference the original message via `in_reply_to`.
 - The bot's own messages are ignored when they echo back on the event stream.
+- While the realtime stream is connected the bot refreshes its presence
+  (`MyAccountService/UpdatePresence`) every 60s so it shows as online.
 
 ### Docker Authentication (GCP)
 If using the Firestore MCP server in Docker, you must provide service account credentials. 
@@ -137,6 +141,8 @@ For file-based/command MCP servers that communicate via stdin/stdout:
 - Connects to a self-hosted Chatto server (realtime WebSocket + ConnectRPC).
 - Watches one configured room and keeps a rolling history window for context.
 - Listens for messages addressing the bot and replies in-room (or in-thread).
+- Answers direct messages without requiring a mention, and reports itself
+  online via periodic presence updates.
 - Supports multiple MCP servers (SSE and stdio transports).
 - Prefixes tool names with server name when multiple servers are configured.
 - Includes local host tools for deployment, version checks, and journald log inspection.

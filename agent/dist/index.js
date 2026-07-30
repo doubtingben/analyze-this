@@ -309,33 +309,45 @@ async function run() {
     const mentionNames = [...new Set([CHATTO_BOT_NAME, bot.displayName, bot.login].filter(Boolean).map((n) => n.toLowerCase()))];
     console.log(`Connected to Chatto at ${CHATTO_URL} as ${botName} (user ${bot.id}).`);
     const MAX_HISTORY = 50;
-    const channelHistory = [];
-    const pushHistory = (nick, message) => {
-        channelHistory.push({ nick, message });
-        if (channelHistory.length > MAX_HISTORY) {
-            channelHistory.shift();
+    const roomHistories = new Map();
+    const historyFor = (roomId) => {
+        let history = roomHistories.get(roomId);
+        if (!history) {
+            history = [];
+            roomHistories.set(roomId, history);
+        }
+        return history;
+    };
+    const pushHistory = (roomId, nick, message) => {
+        const history = historyFor(roomId);
+        history.push({ nick, message });
+        if (history.length > MAX_HISTORY) {
+            history.shift();
+        }
+    };
+    // Seed conversation context from a room's recent timeline.
+    const seedHistory = async (roomId, excludeEventId) => {
+        try {
+            const recent = await client.getRecentRoomMessages(roomId, MAX_HISTORY);
+            for (const { message, authorName } of recent) {
+                if (message.id === excludeEventId) {
+                    continue;
+                }
+                pushHistory(roomId, authorName, message.body ?? '');
+            }
+            console.log(`Seeded ${recent.length} messages of history for room ${roomId}.`);
+        }
+        catch (error) {
+            console.error(`Failed to seed history for room ${roomId}:`, error);
         }
     };
     await client.joinRoom(CHATTO_ROOM_ID);
-    // Seed conversation context from the room's recent timeline.
-    try {
-        const recent = await client.getRecentRoomMessages(CHATTO_ROOM_ID, MAX_HISTORY);
-        for (const { message, authorName } of recent) {
-            pushHistory(authorName, message.body ?? '');
-        }
-        console.log(`Seeded ${recent.length} messages of room history.`);
-    }
-    catch (error) {
-        console.error('Failed to seed room history:', error);
-    }
+    await seedHistory(CHATTO_ROOM_ID);
     const isMention = (body) => {
         const lower = body.toLowerCase();
         return mentionNames.some((name) => lower.includes(name));
     };
     client.start(async ({ message, authorName }) => {
-        if (message.roomId !== CHATTO_ROOM_ID) {
-            return;
-        }
         // The realtime stream echoes our own messages back; don't reply to ourselves.
         if (message.actorId === bot.id) {
             return;
@@ -345,28 +357,40 @@ async function run() {
         if (message.echoOfEventId) {
             return;
         }
+        // Answer the configured channel plus any direct-message room.
+        const isMainRoom = message.roomId === CHATTO_ROOM_ID;
+        const isDm = !isMainRoom && await client.isDmRoom(message.roomId);
+        if (!isMainRoom && !isDm) {
+            return;
+        }
+        // First DM from someone: pull recent context before handling this message.
+        if (isDm && !roomHistories.has(message.roomId)) {
+            await seedHistory(message.roomId, message.id);
+        }
         const body = message.body ?? '';
-        pushHistory(authorName, body);
-        if (!isMention(body)) {
+        pushHistory(message.roomId, authorName, body);
+        // In the channel the bot only answers when addressed; DMs are always for it.
+        if (isMainRoom && !isMention(body)) {
             return;
         }
         const query = body.replace(new RegExp(`^@?${escapeRegExp(botName)}[:,]?\\s*`, 'i'), '').trim();
-        console.log(`Received query from ${authorName}: ${query}`);
+        console.log(`Received query from ${authorName}${isDm ? ' (DM)' : ''}: ${query}`);
+        const replyPrefix = isDm ? '' : `${authorName}: `;
         try {
-            const text = await generateReply(query, registry.tools, registry.callTool, channelHistory);
+            const text = await generateReply(query, registry.tools, registry.callTool, historyFor(message.roomId));
             const replyText = text || "(no response)";
-            const sent = await client.sendMessage(CHATTO_ROOM_ID, `${authorName}: ${replyText}`, {
+            const sent = await client.sendMessage(message.roomId, `${replyPrefix}${replyText}`, {
                 inReplyTo: message.id,
                 threadRootEventId: message.threadRootEventId || undefined,
             });
             if (sent) {
-                pushHistory(botName, `${authorName}: ${replyText}`);
+                pushHistory(message.roomId, botName, `${replyPrefix}${replyText}`);
             }
         }
         catch (err) {
             console.error('Error generating response:', err);
             try {
-                await client.sendMessage(CHATTO_ROOM_ID, `${authorName}: Sorry, I encountered an error processing your request.`, {
+                await client.sendMessage(message.roomId, `${replyPrefix}Sorry, I encountered an error processing your request.`, {
                     inReplyTo: message.id,
                     threadRootEventId: message.threadRootEventId || undefined,
                 });
