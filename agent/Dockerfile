@@ -31,10 +31,8 @@ RUN npm run build
 COPY mcp-config.docker.json ./mcp-config.json
 
 # Environment variables (override at runtime)
-ENV IRC_SERVER=chat.interestedparticipant.org
-ENV IRC_PORT=6697
-ENV IRC_NICK=AnalyzeBot
-ENV IRC_CHANNEL=#analyze-this
+# CHATTO_TOKEN and CHATTO_ROOM_ID must be provided at runtime.
+ENV CHATTO_URL=http://nixos-back-channel:4000
 ENV MCP_CONFIG_FILE=/app/agent/mcp-config.json
 
 CMD ["npm", "start"]

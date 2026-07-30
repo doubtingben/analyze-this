@@ -1,0 +1,279 @@
+import WebSocket from 'ws';
+import { RealtimeClientFrame, RealtimeServerFrame, } from './gen/chatto/realtime/v1/realtime_pb.js';
+import { CreateMessageRequest, CreateMessageResponse, GetMessageRequest, GetMessageResponse, } from './gen/chatto/api/v1/messages_pb.js';
+import { GetViewerResponse } from './gen/chatto/api/v1/viewer_pb.js';
+import { GetRoomEventsRequest, GetRoomEventsResponse, } from './gen/chatto/api/v1/room_timeline_pb.js';
+import { GetUserRequest, GetUserResponse } from './gen/chatto/api/v1/member_directory_pb.js';
+// Chatto's realtime protocol version this client speaks. Matches the vendored
+// chatto.realtime.v1 types under src/gen (server 0.4.x).
+const REALTIME_PROTOCOL_VERSION = 1;
+const JSON_PARSE_OPTIONS = { ignoreUnknownFields: true };
+export class ChattoClient {
+    baseUrl;
+    token;
+    userCache = new Map();
+    ws = null;
+    stopped = false;
+    reconnectDelayMs = 2000;
+    heartbeatWatchdog = null;
+    heartbeatIntervalSeconds = 30;
+    onRoomMessage = null;
+    constructor(options) {
+        this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+        this.token = options.token;
+    }
+    // --- ConnectRPC (JSON over HTTP) ---
+    async callConnect(service, method, request) {
+        const url = `${this.baseUrl}/api/connect/${service}/${method}`;
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${this.token}`,
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+            },
+            body: JSON.stringify(request),
+        });
+        const text = await response.text();
+        if (!response.ok) {
+            let detail = text;
+            try {
+                const parsed = JSON.parse(text);
+                detail = `${parsed.code || 'error'}: ${parsed.message || text}`;
+            }
+            catch {
+                // keep raw body
+            }
+            throw new Error(`Chatto ${service}/${method} failed (HTTP ${response.status}): ${detail}`);
+        }
+        return JSON.parse(text);
+    }
+    async getViewer() {
+        const json = await this.callConnect('chatto.api.v1.ViewerService', 'GetViewer', {});
+        const viewer = GetViewerResponse.fromJson(json, JSON_PARSE_OPTIONS);
+        const profile = viewer.user?.profile;
+        if (!profile) {
+            throw new Error('Chatto GetViewer returned no user profile');
+        }
+        this.userCache.set(profile.id, profile);
+        return profile;
+    }
+    async getUser(userId) {
+        const cached = this.userCache.get(userId);
+        if (cached) {
+            return cached;
+        }
+        try {
+            const request = new GetUserRequest({ target: { case: 'userId', value: userId } });
+            const json = await this.callConnect('chatto.api.v1.UserService', 'GetUser', request.toJson());
+            const response = GetUserResponse.fromJson(json, JSON_PARSE_OPTIONS);
+            const user = response.user?.user;
+            if (user) {
+                this.userCache.set(user.id, user);
+                return user;
+            }
+        }
+        catch (error) {
+            console.error(`Failed to look up Chatto user ${userId}:`, error);
+        }
+        return null;
+    }
+    async getUserName(userId) {
+        const user = await this.getUser(userId);
+        return user?.displayName || user?.login || userId;
+    }
+    async getMessage(roomId, eventId) {
+        const request = new GetMessageRequest({ roomId, eventId });
+        const json = await this.callConnect('chatto.api.v1.MessageService', 'GetMessage', request.toJson());
+        const response = GetMessageResponse.fromJson(json, JSON_PARSE_OPTIONS);
+        return response.message ?? null;
+    }
+    async sendMessage(roomId, body, options = {}) {
+        const request = new CreateMessageRequest({
+            roomId,
+            body,
+            inReplyTo: options.inReplyTo ?? '',
+            threadRootEventId: options.threadRootEventId ?? '',
+        });
+        const json = await this.callConnect('chatto.api.v1.MessageService', 'CreateMessage', request.toJson());
+        const response = CreateMessageResponse.fromJson(json, JSON_PARSE_OPTIONS);
+        return response.message ?? null;
+    }
+    /**
+     * Fetch the most recent messages in a room, oldest first. Also warms the
+     * user cache from the response's included users.
+     */
+    async getRecentRoomMessages(roomId, limit) {
+        const request = new GetRoomEventsRequest({ roomId, limit });
+        const json = await this.callConnect('chatto.api.v1.RoomService', 'GetRoomEvents', request.toJson());
+        const response = GetRoomEventsResponse.fromJson(json, JSON_PARSE_OPTIONS);
+        const page = response.page;
+        if (!page) {
+            return [];
+        }
+        for (const [id, user] of Object.entries(page.includes?.users ?? {})) {
+            this.userCache.set(id, user);
+        }
+        const messages = [];
+        for (const event of page.events) {
+            if (event.event.case !== 'messagePosted') {
+                continue;
+            }
+            const message = event.event.value.message;
+            if (!message || message.body === undefined) {
+                continue;
+            }
+            const author = this.userCache.get(message.actorId);
+            messages.push({
+                message,
+                authorName: author?.displayName || author?.login || message.actorId,
+            });
+        }
+        return messages;
+    }
+    // --- Realtime WebSocket ---
+    start(onRoomMessage) {
+        this.onRoomMessage = onRoomMessage;
+        this.stopped = false;
+        this.connectRealtime();
+    }
+    stop() {
+        this.stopped = true;
+        this.clearWatchdog();
+        this.ws?.terminate();
+        this.ws = null;
+    }
+    realtimeUrl() {
+        return this.baseUrl.replace(/^http/, 'ws') + '/api/realtime';
+    }
+    connectRealtime() {
+        if (this.stopped) {
+            return;
+        }
+        const ws = new WebSocket(this.realtimeUrl());
+        ws.binaryType = 'nodebuffer';
+        this.ws = ws;
+        ws.on('open', () => {
+            const hello = new RealtimeClientFrame({
+                frame: {
+                    case: 'hello',
+                    value: {
+                        protocolVersion: REALTIME_PROTOCOL_VERSION,
+                        bearerToken: this.token,
+                    },
+                },
+            });
+            ws.send(hello.toBinary());
+        });
+        ws.on('message', (data) => {
+            let frame;
+            try {
+                frame = RealtimeServerFrame.fromBinary(new Uint8Array(data));
+            }
+            catch (error) {
+                console.error('Failed to decode Chatto realtime frame:', error);
+                return;
+            }
+            this.handleServerFrame(ws, frame);
+        });
+        ws.on('error', (error) => {
+            console.error('Chatto realtime socket error:', error.message);
+        });
+        ws.on('close', () => {
+            this.clearWatchdog();
+            if (this.ws === ws) {
+                this.ws = null;
+            }
+            this.scheduleReconnect();
+        });
+    }
+    handleServerFrame(ws, serverFrame) {
+        this.resetWatchdog(ws);
+        const frame = serverFrame.frame;
+        switch (frame.case) {
+            case 'hello': {
+                if (frame.value.heartbeatIntervalSeconds > 0) {
+                    this.heartbeatIntervalSeconds = frame.value.heartbeatIntervalSeconds;
+                }
+                console.log(`Chatto realtime hello: server ${frame.value.serverVersion}, ` +
+                    `protocol v${frame.value.protocolVersion}, heartbeat every ${this.heartbeatIntervalSeconds}s`);
+                const subscribe = new RealtimeClientFrame({
+                    frame: { case: 'subscribeEvents', value: {} },
+                });
+                ws.send(subscribe.toBinary());
+                break;
+            }
+            case 'subscribed':
+                console.log('Chatto realtime event stream subscribed.');
+                this.reconnectDelayMs = 2000;
+                break;
+            case 'event': {
+                const event = frame.value.event;
+                if (event.case === 'messagePosted') {
+                    void this.deliverRoomMessage(event.value.roomId, event.value.messageEventId);
+                }
+                break;
+            }
+            case 'heartbeat':
+            case 'pong':
+                break;
+            case 'error':
+                console.error(`Chatto realtime error (${frame.value.fatal ? 'fatal' : 'non-fatal'}): ` +
+                    `${frame.value.code}: ${frame.value.message}`);
+                break;
+            case 'close':
+                console.error(`Chatto realtime close: ${frame.value.code}: ${frame.value.message}`);
+                if (!frame.value.reconnect) {
+                    // Credentials rejected or protocol retired; let systemd restart us
+                    // rather than hammering the server with a doomed reconnect loop.
+                    console.error('Server asked us not to reconnect. Exiting.');
+                    process.exit(1);
+                }
+                if (frame.value.retryAfterMs > 0) {
+                    this.reconnectDelayMs = frame.value.retryAfterMs;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    async deliverRoomMessage(roomId, messageEventId) {
+        if (!this.onRoomMessage) {
+            return;
+        }
+        try {
+            const message = await this.getMessage(roomId, messageEventId);
+            if (!message || message.body === undefined || message.deletedAt) {
+                return;
+            }
+            const authorName = await this.getUserName(message.actorId);
+            await this.onRoomMessage({ message, authorName });
+        }
+        catch (error) {
+            console.error(`Failed to handle Chatto message ${messageEventId} in ${roomId}:`, error);
+        }
+    }
+    resetWatchdog(ws) {
+        this.clearWatchdog();
+        const timeoutMs = Math.max(this.heartbeatIntervalSeconds, 5) * 2500;
+        this.heartbeatWatchdog = setTimeout(() => {
+            console.error(`No Chatto realtime traffic for ${timeoutMs}ms; reconnecting.`);
+            ws.terminate();
+        }, timeoutMs);
+    }
+    clearWatchdog() {
+        if (this.heartbeatWatchdog) {
+            clearTimeout(this.heartbeatWatchdog);
+            this.heartbeatWatchdog = null;
+        }
+    }
+    scheduleReconnect() {
+        if (this.stopped) {
+            return;
+        }
+        const delay = this.reconnectDelayMs;
+        console.log(`Chatto realtime disconnected; reconnecting in ${Math.round(delay / 1000)}s.`);
+        this.reconnectDelayMs = Math.min(delay * 2, 60000);
+        setTimeout(() => this.connectRealtime(), delay);
+    }
+}

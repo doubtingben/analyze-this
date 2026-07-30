@@ -238,7 +238,7 @@ in
   users.users.analyze-agent = {
     isSystemUser = true;
     group = "analyze-this";
-    description = "Analyze This IRC Agent Service";
+    description = "Analyze This Chatto Agent Service";
     extraGroups = [ "systemd-journal" ];
   };
   
@@ -478,8 +478,10 @@ in
     };
   };
 
+  # Requires CHATTO_TOKEN and CHATTO_ROOM_ID (plus optional CHATTO_URL /
+  # CHATTO_BOT_NAME) in the agent_env secret file.
   systemd.services.analyze-agent = {
-    description = "Analyze This IRC Agent";
+    description = "Analyze This Chatto Agent";
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import OpenAI from 'openai';
-import { Client } from 'irc-framework';
+import { ChattoClient } from './chatto.js';
+import type { IncomingRoomMessage } from './chatto.js';
 import { buildMcpToolRegistry } from './mcp.js';
 import type { McpToolRegistry } from './mcp.js';
 import { exec, execFile } from 'child_process';
@@ -25,14 +26,13 @@ const llm = new OpenAI({
     },
 });
 
-// IRC Configuration
-const IRC_SERVER = process.env.IRC_SERVER || 'chat.interestedparticipant.org';
-const IRC_PORT = parseInt(process.env.IRC_PORT || '6697');
-const IRC_NICK = process.env.IRC_NICK || 'AnalyzeBot';
-const IRC_CHANNEL = process.env.IRC_CHANNEL || '#analyze-this';
-const IRC_TYPING_ENABLED = (process.env.IRC_TYPING_ENABLED || 'true').toLowerCase() !== 'false';
-const IRC_TYPING_INTERVAL_MS = parseInt(process.env.IRC_TYPING_INTERVAL_MS || '3000', 10);
-const IRC_TYPING_MIN_INTERVAL_MS = Math.max(3000, Number.isFinite(IRC_TYPING_INTERVAL_MS) ? IRC_TYPING_INTERVAL_MS : 3000);
+// Chatto Configuration
+const CHATTO_URL = process.env.CHATTO_URL || 'http://nixos-back-channel:4000';
+const CHATTO_TOKEN = process.env.CHATTO_TOKEN || '';
+const CHATTO_ROOM_ID = process.env.CHATTO_ROOM_ID || '';
+// Optional override for the name users mention to address the bot; defaults
+// to the bot account's display name / login from GetViewer.
+const CHATTO_BOT_NAME = process.env.CHATTO_BOT_NAME || '';
 
 const LOG_TARGET_UNITS = {
     backend: ['analyze-backend.service'],
@@ -321,68 +321,102 @@ async function run() {
         console.error('Failed to load MCP tools:', error);
     }
 
-    // Initialize IRC Client
-    const client = new Client();
-    const typingManager = createTypingManager(client);
+    // Initialize Chatto Client
+    if (!CHATTO_TOKEN) {
+        console.error('CHATTO_TOKEN is not set; cannot connect to Chatto.');
+        process.exit(1);
+    }
+    if (!CHATTO_ROOM_ID) {
+        console.error('CHATTO_ROOM_ID is not set; cannot connect to Chatto.');
+        process.exit(1);
+    }
 
-    client.connect({
-        host: IRC_SERVER,
-        port: IRC_PORT,
-        nick: IRC_NICK,
-        username: process.env.IRC_USERNAME || IRC_NICK,
-        password: process.env.IRC_PASSWORD,
-        tls: true,
-        rejectUnauthorized: false,
-    });
+    const client = new ChattoClient({ baseUrl: CHATTO_URL, token: CHATTO_TOKEN });
 
-    client.on('registered', () => {
-        console.log('Connected to IRC server.');
-        console.log(`IRC typing notifications ${typingManager.isAvailable() ? 'enabled' : 'disabled'} (message-tags ${client.network.cap.isEnabled('message-tags') ? 'active' : 'unavailable'}).`);
-        client.join(IRC_CHANNEL);
-        console.log(`Joined ${IRC_CHANNEL}`);
-    });
+    const bot = await client.getViewer();
+    const botName = CHATTO_BOT_NAME || bot.displayName || bot.login;
+    const mentionNames = [...new Set(
+        [CHATTO_BOT_NAME, bot.displayName, bot.login].filter(Boolean).map((n) => n.toLowerCase()),
+    )];
+    console.log(`Connected to Chatto at ${CHATTO_URL} as ${botName} (user ${bot.id}).`);
 
     const MAX_HISTORY = 50;
     const channelHistory: { nick: string, message: string }[] = [];
+    const pushHistory = (nick: string, message: string) => {
+        channelHistory.push({ nick, message });
+        if (channelHistory.length > MAX_HISTORY) {
+            channelHistory.shift();
+        }
+    };
 
-    client.on('message', async (event: any) => {
-        if (event.target === IRC_CHANNEL) {
-            const message = event.message;
-            const nick = event.nick;
+    // Seed conversation context from the room's recent timeline.
+    try {
+        const recent = await client.getRecentRoomMessages(CHATTO_ROOM_ID, MAX_HISTORY);
+        for (const { message, authorName } of recent) {
+            pushHistory(authorName, message.body ?? '');
+        }
+        console.log(`Seeded ${recent.length} messages of room history.`);
+    } catch (error) {
+        console.error('Failed to seed room history:', error);
+    }
 
-            channelHistory.push({ nick, message });
-            if (channelHistory.length > MAX_HISTORY) {
-                channelHistory.shift();
+    const isMention = (body: string) => {
+        const lower = body.toLowerCase();
+        return mentionNames.some((name) => lower.includes(name));
+    };
+
+    client.start(async ({ message, authorName }: IncomingRoomMessage) => {
+        if (message.roomId !== CHATTO_ROOM_ID) {
+            return;
+        }
+        // The realtime stream echoes our own messages back; don't reply to ourselves.
+        if (message.actorId === bot.id) {
+            return;
+        }
+        // Thread replies echoed into the channel arrive as a second event for
+        // the same content; only handle the canonical message.
+        if (message.echoOfEventId) {
+            return;
+        }
+
+        const body = message.body ?? '';
+        pushHistory(authorName, body);
+
+        if (!isMention(body)) {
+            return;
+        }
+
+        const query = body.replace(new RegExp(`^@?${escapeRegExp(botName)}[:,]?\\s*`, 'i'), '').trim();
+        console.log(`Received query from ${authorName}: ${query}`);
+
+        try {
+            const text = await generateReply(query, registry.tools, registry.callTool, channelHistory);
+            const replyText = text || "(no response)";
+
+            const sent = await client.sendMessage(CHATTO_ROOM_ID, `${authorName}: ${replyText}`, {
+                inReplyTo: message.id,
+                threadRootEventId: message.threadRootEventId || undefined,
+            });
+
+            if (sent) {
+                pushHistory(botName, `${authorName}: ${replyText}`);
             }
-
-            if (message.startsWith(`${IRC_NICK}:`) || message.includes(IRC_NICK)) {
-                const query = message.replace(`${IRC_NICK}:`, '').trim();
-                console.log(`Received query from ${nick}: ${query}`);
-
-                const stopTyping = typingManager.start(IRC_CHANNEL);
-                try {
-                    const text = await generateReply(query, registry.tools, registry.callTool, channelHistory);
-                    const replyText = text || "(no response)";
-
-                    client.say(IRC_CHANNEL, `${nick}: ${replyText}`);
-
-                    channelHistory.push({ nick: IRC_NICK, message: `${nick}: ${replyText}` });
-                    if (channelHistory.length > MAX_HISTORY) {
-                        channelHistory.shift();
-                    }
-                } catch (err) {
-                    console.error('Error generating response:', err);
-                    client.say(IRC_CHANNEL, `${nick}: Sorry, I encountered an error processing your request.`);
-                } finally {
-                    stopTyping();
-                }
+        } catch (err) {
+            console.error('Error generating response:', err);
+            try {
+                await client.sendMessage(CHATTO_ROOM_ID, `${authorName}: Sorry, I encountered an error processing your request.`, {
+                    inReplyTo: message.id,
+                    threadRootEventId: message.threadRootEventId || undefined,
+                });
+            } catch (sendErr) {
+                console.error('Failed to send error reply:', sendErr);
             }
         }
     });
+}
 
-    client.on('error', (err: any) => {
-        // console.error('IRC Error:', err);
-    });
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 async function generateReply(
@@ -392,10 +426,10 @@ async function generateReply(
     history: { nick: string, message: string }[] = []
 ): Promise<string> {
     const historyText = history.map(h => `<${h.nick}> ${h.message}`).join('\n');
-    const systemPrompt = `You are AnalyzeBot. Keep responses concise and useful in IRC. Use tools when needed. You can manage deployments, check the current app version, and inspect backend and worker journald logs using your tools. The official git repository URL is 'https://github.com/doubtingben/analyze-this.git'.\n\n` +
-        `Here is the recent channel history for context:\n` +
+    const systemPrompt = `You are AnalyzeBot, a helpful bot in a Chatto chat room. Keep responses concise and useful in chat. Use tools when needed. You can manage deployments, check the current app version, and inspect backend and worker journald logs using your tools. The official git repository URL is 'https://github.com/doubtingben/analyze-this.git'.\n\n` +
+        `Here is the recent room history for context:\n` +
         (historyText ? historyText : "(no history yet)") + `\n\n` +
-        `If the channel history is missing or incomplete for you to understand the context, it's ok to ask the user for additional context.`;
+        `If the room history is missing or incomplete for you to understand the context, it's ok to ask the user for additional context.`;
 
     const messages: any[] = [
         {
@@ -476,93 +510,5 @@ function safeParseJson(value: string): Record<string, any> {
     }
 }
 
-type TypingEntry = {
-    activeRequests: number;
-    interval: NodeJS.Timeout | null;
-    lastSentAt: number;
-};
-
-function createTypingManager(client: any) {
-    const entries = new Map<string, TypingEntry>();
-
-    function isAvailable() {
-        return IRC_TYPING_ENABLED &&
-            client.network.cap.isEnabled('message-tags') &&
-            client.network.supportsTag('typing');
-    }
-
-    function sendTyping(target: string, state: 'active' | 'done') {
-        if (!isAvailable()) {
-            return;
-        }
-
-        try {
-            client.tagmsg(target, { '+typing': state });
-        } catch (error) {
-            console.error(`Failed to send typing state ${state} to ${target}:`, error);
-        }
-    }
-
-    function sendActive(target: string, entry: TypingEntry) {
-        const now = Date.now();
-        if (now - entry.lastSentAt < IRC_TYPING_MIN_INTERVAL_MS) {
-            return;
-        }
-
-        sendTyping(target, 'active');
-        entry.lastSentAt = now;
-    }
-
-    function stop(target: string) {
-        const entry = entries.get(target);
-        if (!entry) {
-            return;
-        }
-
-        entry.activeRequests -= 1;
-        if (entry.activeRequests > 0) {
-            return;
-        }
-
-        if (entry.interval) {
-            clearInterval(entry.interval);
-        }
-        entries.delete(target);
-        sendTyping(target, 'done');
-    }
-
-    function start(target: string) {
-        let entry = entries.get(target);
-        if (!entry) {
-            entry = {
-                activeRequests: 0,
-                interval: null,
-                lastSentAt: 0,
-            };
-            entries.set(target, entry);
-        }
-
-        entry.activeRequests += 1;
-
-        if (entry.activeRequests === 1) {
-            sendActive(target, entry);
-            entry.interval = setInterval(() => {
-                const currentEntry = entries.get(target);
-                if (!currentEntry || currentEntry.activeRequests < 1) {
-                    return;
-                }
-                sendActive(target, currentEntry);
-            }, IRC_TYPING_MIN_INTERVAL_MS);
-        }
-
-        return () => stop(target);
-    }
-
-    return {
-        isAvailable,
-        start,
-        stop,
-    };
-}
 
 run().catch(console.error);
