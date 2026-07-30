@@ -16,6 +16,7 @@ import {
     GetRoomEventsResponse,
 } from './gen/chatto/api/v1/room_timeline_pb.js';
 import { GetUserRequest, GetUserResponse } from './gen/chatto/api/v1/member_directory_pb.js';
+import { JoinRoomRequest, JoinRoomResponse } from './gen/chatto/api/v1/rooms_pb.js';
 import type { Message as ChattoMessage } from './gen/chatto/api/v1/message_types_pb.js';
 import type { User } from './gen/chatto/api/v1/users_pb.js';
 
@@ -118,6 +119,14 @@ export class ChattoClient {
     async getUserName(userId: string): Promise<string> {
         const user = await this.getUser(userId);
         return user?.displayName || user?.login || userId;
+    }
+
+    /** Join a room. Idempotent when already a member. */
+    async joinRoom(roomId: string): Promise<void> {
+        const request = new JoinRoomRequest({ roomId });
+        const json = await this.callConnect('chatto.api.v1.RoomService', 'JoinRoom', request.toJson());
+        const response = JoinRoomResponse.fromJson(json, JSON_PARSE_OPTIONS);
+        console.log(`Joined Chatto room ${response.room?.name ?? roomId} (${roomId}).`);
     }
 
     async getMessage(roomId: string, eventId: string): Promise<ChattoMessage | null> {

@@ -349,6 +349,8 @@ async function run() {
         }
     };
 
+    await client.joinRoom(CHATTO_ROOM_ID);
+
     // Seed conversation context from the room's recent timeline.
     try {
         const recent = await client.getRecentRoomMessages(CHATTO_ROOM_ID, MAX_HISTORY);

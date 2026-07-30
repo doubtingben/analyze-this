@@ -4,6 +4,7 @@ import { CreateMessageRequest, CreateMessageResponse, GetMessageRequest, GetMess
 import { GetViewerResponse } from './gen/chatto/api/v1/viewer_pb.js';
 import { GetRoomEventsRequest, GetRoomEventsResponse, } from './gen/chatto/api/v1/room_timeline_pb.js';
 import { GetUserRequest, GetUserResponse } from './gen/chatto/api/v1/member_directory_pb.js';
+import { JoinRoomRequest, JoinRoomResponse } from './gen/chatto/api/v1/rooms_pb.js';
 // Chatto's realtime protocol version this client speaks. Matches the vendored
 // chatto.realtime.v1 types under src/gen (server 0.4.x).
 const REALTIME_PROTOCOL_VERSION = 1;
@@ -81,6 +82,13 @@ export class ChattoClient {
     async getUserName(userId) {
         const user = await this.getUser(userId);
         return user?.displayName || user?.login || userId;
+    }
+    /** Join a room. Idempotent when already a member. */
+    async joinRoom(roomId) {
+        const request = new JoinRoomRequest({ roomId });
+        const json = await this.callConnect('chatto.api.v1.RoomService', 'JoinRoom', request.toJson());
+        const response = JoinRoomResponse.fromJson(json, JSON_PARSE_OPTIONS);
+        console.log(`Joined Chatto room ${response.room?.name ?? roomId} (${roomId}).`);
     }
     async getMessage(roomId, eventId) {
         const request = new GetMessageRequest({ roomId, eventId });
