@@ -1,9 +1,10 @@
 import os
 import base64
+import urllib.parse
 
 import httpx
 
-from podcast_content import concatenate_mp3_segments, read_blob_bytes
+from podcast_content import concatenate_mp3_segments, read_blob_bytes, _resolve_and_validate_ip
 from podcast_drivers.base import AudioGenerationResult, PodcastAudioDriver
 
 
@@ -83,10 +84,33 @@ class ElevenLabsPodcastAudioDriver(PodcastAudioDriver):
 
     async def _read_source_audio_bytes(self, source_path: str) -> bytes:
         if source_path.startswith(("http://", "https://")):
-            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-                response = await client.get(source_path)
-                response.raise_for_status()
-                return response.content
+            parsed_url = urllib.parse.urlparse(source_path)
+            if not parsed_url.hostname:
+                raise RuntimeError("invalid_url")
+
+            _resolve_and_validate_ip(parsed_url.hostname)
+
+            current_url = source_path
+
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=False) as client:
+                for _ in range(5):
+                    parsed = urllib.parse.urlparse(current_url)
+                    if not parsed.hostname:
+                        raise RuntimeError("invalid_redirect_url")
+
+                    _resolve_and_validate_ip(parsed.hostname)
+
+                    response = await client.get(current_url)
+                    if 300 <= response.status_code < 400:
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise RuntimeError("missing_location_header")
+                        current_url = urllib.parse.urljoin(current_url, location)
+                    else:
+                        response.raise_for_status()
+                        return response.content
+
+                raise RuntimeError("too_many_redirects")
 
         if source_path.startswith("data:"):
             try:
