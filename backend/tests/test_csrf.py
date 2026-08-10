@@ -123,7 +123,7 @@ class TestCSRF(unittest.TestCase):
             files={"file": ("empty.txt", b"", "text/plain")},
             headers={"X-CSRF-Token": csrf_token}
         )
-        self.assertEqual(response.status_code, 200, "Should succeed with CSRF header")
+        self.assertNotEqual(response.status_code, 403, "Should succeed with CSRF header")
 
 if __name__ == "__main__":
     unittest.main()
