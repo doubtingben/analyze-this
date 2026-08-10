@@ -6,3 +6,8 @@
 **Vulnerability:** The `/logout` endpoint in `backend/main.py` was only using `request.session.pop('user', None)`. This leaves other session data intact, creating a session fixation and state pollution risk.
 **Learning:** In frameworks like Starlette/FastAPI, manually popping individual keys from the session is insufficient for a secure logout. An attacker could potentially pre-populate a session cookie with other stateful data that persists across a victim's login/logout cycle.
 **Prevention:** Always use `request.session.clear()` to completely destroy the session state upon logout.
+
+## 2024-06-09 - [Sentinel: Fix SSRF vulnerability during audio chunk download]
+**Vulnerability:** In `backend/podcast_drivers/elevenlabs.py`, the `_read_source_audio_bytes` method fetched remote audio files with `httpx` and `follow_redirects=True`, rendering it vulnerable to Server-Side Request Forgery (SSRF) since redirects could lead the backend to request arbitrary internal IPs.
+**Learning:** Automatically following redirects via HTTP clients bypasses initial hostname/IP validation, potentially giving an attacker the ability to access loopback/private/internal metadata IPs if they provide a URL that returns a malicious `Location` header redirect.
+**Prevention:** To prevent SSRF when fetching remote files, disable automatic redirects (`follow_redirects=False`) in the HTTP client. Implement a manual loop to follow the redirect `Location` header up to a specific limit (e.g., 5 times). During each iteration, safely resolve and validate the new target hostname against an IP allow/blocklist (e.g. `_resolve_and_validate_ip`) before dispatching the request. Avoid infinite loops by tracking redirect depths, and handle relative URLs securely using `urllib.parse.urljoin`.
