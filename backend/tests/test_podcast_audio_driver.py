@@ -42,7 +42,10 @@ class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
         driver = ElevenLabsPodcastAudioDriver()
         response = _MockResponse(content=b"remote-audio")
 
-        with patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient(response)):
+        with (
+            patch("podcast_drivers.elevenlabs.httpx.AsyncClient", return_value=_MockAsyncClient(response)),
+            patch("podcast_drivers.elevenlabs._resolve_and_validate_ip", return_value="127.0.0.1")
+        ):
             result = await driver.normalize_source_audio(
                 source_item={
                     "content": "https://example.com/audio.mp3",
