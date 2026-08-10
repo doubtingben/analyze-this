@@ -1,9 +1,10 @@
 import os
 import base64
+import urllib.parse
 
 import httpx
 
-from podcast_content import concatenate_mp3_segments, read_blob_bytes
+from podcast_content import _resolve_and_validate_ip, concatenate_mp3_segments, read_blob_bytes
 from podcast_drivers.base import AudioGenerationResult, PodcastAudioDriver
 
 
@@ -83,10 +84,29 @@ class ElevenLabsPodcastAudioDriver(PodcastAudioDriver):
 
     async def _read_source_audio_bytes(self, source_path: str) -> bytes:
         if source_path.startswith(("http://", "https://")):
-            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-                response = await client.get(source_path)
-                response.raise_for_status()
-                return response.content
+            redirects = 0
+            current_url = source_path
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=False) as client:
+                while True:
+                    parsed_url = urllib.parse.urlparse(current_url)
+                    if parsed_url.hostname:
+                        _resolve_and_validate_ip(parsed_url.hostname)
+
+                    response = await client.get(current_url)
+
+                    if response.is_redirect:
+                        redirects += 1
+                        if redirects > 5:
+                            raise RuntimeError("too_many_redirects")
+
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise RuntimeError("invalid_redirect")
+
+                        current_url = urllib.parse.urljoin(current_url, location)
+                    else:
+                        response.raise_for_status()
+                        return response.content
 
         if source_path.startswith("data:"):
             try:
