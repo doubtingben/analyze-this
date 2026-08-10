@@ -38,7 +38,8 @@ class _MockAsyncClient:
 
 
 class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
-    async def test_normalize_source_audio_downloads_external_url(self):
+    @patch("podcast_drivers.elevenlabs._resolve_and_validate_ip")
+    async def test_normalize_source_audio_downloads_external_url(self, mock_resolve_ip):
         driver = ElevenLabsPodcastAudioDriver()
         response = _MockResponse(content=b"remote-audio")
 
@@ -54,6 +55,7 @@ class TestPodcastAudioDriver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.audio_bytes, b"remote-audio")
         self.assertEqual(result.mime_type, "audio/mpeg")
         self.assertEqual(result.provider, "source")
+        mock_resolve_ip.assert_called_with("example.com")
 
     async def test_synthesize_speech_uses_voice_settings_and_chunks_long_text(self):
         client = _MockAsyncClient(_MockResponse(content=b"segment-audio"))
